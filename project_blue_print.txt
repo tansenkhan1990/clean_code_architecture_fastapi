@@ -6,6 +6,13 @@ Your job is to help me build a **production-grade e-commerce backend in Python u
 
 This is a **learning-first senior backend engineering project**.
 
+> **Implementation update — 2026-11-26.** This blueprint has now been
+> implemented and audited. The executable source of truth is the project tree;
+> §60 records the verified final state, the deliberate implementation decisions,
+> and the remaining gaps. Where §60 and an earlier aspiration differ, §60 is the
+> accurate description of what exists today. The architectural rules below
+> remain the standard for future changes.
+
 Do not merely generate code.
 
 For every important technical decision, teach me:
@@ -176,6 +183,12 @@ The application layer must not depend on:
 - HTTP
 - infrastructure implementations
 - environment variables
+- the ambient system clock (inject the `Clock` port)
+- UUID generation (inject the `IdGenerator` port)
+
+`asyncio`, `json`, `logging` and other standard-library utilities are allowed
+when they do not make a business decision. Nondeterministic inputs must arrive
+through ports so that use cases remain deterministic and testable.
 
 Infrastructure implements application-owned ports.
 
@@ -274,6 +287,33 @@ map Result/application error
     ↓
 HTTP response
 ```
+
+### Decided FastAPI response pattern
+
+Every JSON route declares an explicit `response_model` and returns a Pydantic
+model. FastAPI must perform the response validation and serialization; do not
+return a hand-built `JSONResponse`/`Response` body for normal JSON routes.
+
+When a route needs a non-200 status or response headers, inject Starlette's
+`Response` as a parameter and set `status_code`/headers on it while still
+returning the Pydantic body:
+
+```python
+@router.post("", response_model=OrderResponse, status_code=201)
+async def create_order(
+    body: CreateOrderRequest,
+    principal: PrincipalDep,
+    use_case: CreateOrderDep,
+    response: Response,
+) -> OrderResponse:
+    outcome = await controller.create_order(principal, body.to_input())
+    return respond(outcome, response)
+```
+
+`respond()` maps the `HttpOutcome` to a status and headers and returns the
+validated model. This keeps OpenAPI, runtime validation and serialization
+honest. `response_model` on a route that actually returns `Response` gives
+FastAPI nothing to validate and should be treated as a defect.
 
 ---
 
@@ -1081,6 +1121,24 @@ Implement compensation where appropriate.
 
 Implement a reconciliation state for ambiguous payment outcomes.
 
+### Decided checkout implementation
+
+- The use case never imports `uuid4`. The idempotency claim token comes from the
+  injected `IdGenerator` port, like every other identifier.
+- The pending order, pending payment, stock reservation and cart clear commit
+  before the provider is called. The provider charge runs outside every database
+  transaction.
+- A success finalises payment, order and reservation in a new transaction and
+  stages `order.paid` + `payment.succeeded` in the outbox.
+- A decline compensates atomically: payment failed, order cancelled, reserved
+  stock released, cart restored, and `order.cancelled` + `payment.failed`
+  staged. The idempotency claim is released so the customer can retry.
+- A provider timeout or an ambiguous capture returns `202` with
+  `requiresConfirmation: true`; replaying the key returns the same state and
+  never issues a second charge with the same payment reference.
+- A DB failure after capture leaves a pending payment and logs a CRITICAL
+  reconciliation record. There is no automated admin reconciliation endpoint yet.
+
 ---
 
 # 25. IDEMPOTENCY
@@ -1521,7 +1579,20 @@ application -> SQLAlchemy
 application -> Redis
 application -> Kafka
 infrastructure -> main
+application -> ambient clock or UUID generation
 ```
+
+### Current verified state
+
+The repository enforces these boundaries with
+`tests/architecture/test_import_boundaries.py`, which parses every module with
+`ast`. Domain and application may not import FastAPI, Pydantic, SQLAlchemy,
+asyncpg, Redis, aiokafka, JWT/Argon2, observability libraries, `os`, `dotenv` or
+`uuid`; infrastructure may not import `app.main`.
+
+Automated integration coverage currently uses real PostgreSQL and real Redis.
+Kafka is verified through the full Compose stack smoke test, but an automated
+Kafka Testcontainers test is still an open gap. See §60.
 
 ---
 
@@ -1983,10 +2054,16 @@ application cannot import FastAPI
 
 application cannot import SQLAlchemy
 
+application cannot use the ambient clock (use Clock)
+
+application cannot generate UUIDs directly (use IdGenerator)
+
 infrastructure cannot import main
 ```
 
-Architecture violations must fail CI.
+Architecture violations must fail CI. The implementation also bans `uuid` at the
+import level in both domain and application, and uses an AST test rather than a
+grep so relative imports and aliases are resolved correctly.
 
 ---
 
@@ -2458,3 +2535,133 @@ Do not create the project files yet.
 Wait for:
 
 `START PHASE 1`
+
+---
+
+# 60. CURRENT IMPLEMENTATION SNAPSHOT — 2026-11-26
+
+This section is descriptive. It records what was actually built and verified after
+the full architecture/FastAPI audit, so future work does not mistake an
+aspiration in this prompt for an existing capability. `README.md` is the
+operational guide; this file remains the architectural standard.
+
+## 60.1 Status
+
+The project is implemented as a modular monolith under `app/` with PostgreSQL as
+the source of truth, Redis as an optional optimisation, and Kafka integration
+events delivered through a transactional outbox. The API, migrations, workers,
+Docker/Compose stack, CI workflow, k6 scenarios and Terraform baseline all exist.
+
+Verification evidence from the final audit:
+
+| Check | Result |
+| --- | --- |
+| `ruff format --check .` | 200 files already formatted |
+| `ruff check .` | clean |
+| `mypy app` | no issues in 171 source files (Pydantic plugin enabled) |
+| `pytest -q` | 81 passed, including 2 PostgreSQL and 4 Redis integration tests |
+| `docker compose config --quiet` | valid |
+| Docker image | builds; runs as UID 10001; `/health` returns `{"status":"ok"}` |
+| OpenAPI | 16 paths |
+
+A full Compose run also verified PostgreSQL/Redis/Kafka readiness, checkout
+`201`, idempotent replay `200`, outbox publication, inventory reservation
+release, emitted Kafka events, and duplicate-event inbox suppression.
+
+## 60.2 Enforced layer rules
+
+The final dependency direction is exactly:
+
+```text
+domain          -> domain only
+application     -> application + domain
+infrastructure  -> infrastructure + application + domain + libraries
+main            -> everything (composition root only)
+nothing         -> main
+```
+
+Domain and application additionally may not import:
+
+```text
+fastapi, pydantic, pydantic_settings, sqlalchemy, asyncpg, redis,
+aiokafka, jwt, argon2, prometheus_client, opentelemetry, os, dotenv, uuid
+```
+
+Nondeterminism is injected through ports:
+
+- `Clock` is the only source of the current instant.
+- `IdGenerator` is the only source of generated identifiers and idempotency
+  claim tokens.
+- `EventPublisher` accepts a domain `event`; the adapter owns the transport
+  subject and envelope.
+
+`Depends()` remains wiring only. The `HttpContainer` Protocol lets the HTTP
+adapter obtain already-constructed use cases without importing `app.main`.
+
+## 60.3 FastAPI contract
+
+- Every JSON route has a real `response_model` and returns that Pydantic model.
+  Starlette `Response` is injected only to set status codes and headers.
+- Request models are strict Pydantic v2 models with `extra="forbid"`; passwords
+  are not whitespace-stripped.
+- Routes use `Annotated` dependency aliases and contain no business logic.
+- Authentication and authorisation are dependencies/application policies;
+  ownership decisions live in `application/auth/policies.py`.
+- One exception-handling layer maps `ApplicationException` to a safe JSON error
+  envelope; validation errors have the same shape.
+- The lifespan owns startup/shutdown of the outbox worker, Kafka and pooled
+  resources, closing them in reverse order.
+- OpenAPI documents tags, security, status codes and error responses; checkout
+  documents `200`, `201`, `202`, `400`, `401`, `402`, `403`, `404`, `409`,
+  `422`, `429` and `500`.
+- `GET /metrics` is intentionally excluded from the JSON/OpenAPI contract.
+
+## 60.4 Checkout and messaging
+
+- HTTP idempotency: `customer_id + Idempotency-Key`, Redis atomic claim, 24 h
+  completed record, 30 s in-progress claim, input fingerprint, replay of the
+  stored successful result.
+- Declines are not cached as successful responses. Compensation changes payment,
+  order, stock and cart atomically, stages `order.cancelled` + `payment.failed`,
+  and releases the claim so the customer can retry.
+- Provider calls happen after the pending order/payment commit and outside every
+  database transaction.
+- Ambiguous provider outcomes return `202` (`requiresConfirmation`) and preserve
+  a reconcilable pending order; a DB failure after capture logs a CRITICAL
+  record.
+- Transactional outbox: publish after commit, exponential backoff with a cap and
+  dead-lettering after bounded attempts.
+- Durable inbox: `inbox_messages(event_id)` is inserted in the same transaction
+  as the effect; Kafka offsets are committed manually after success.
+
+## 60.5 Remaining gaps
+
+These are known and deliberate; they are not claimed as complete:
+
+- Terraform is a reviewed baseline. It has not been `terraform fmt`/`validate`d
+  or applied because Terraform is unavailable in this environment.
+- Kafka has a full Compose smoke test but no automated Kafka Testcontainers test.
+- Ambiguous captures require an operator workflow; there is no admin
+  reconciliation endpoint.
+- No refresh tokens, revocation, MFA or password reset.
+- `/pay` concurrency relies on provider-side idempotency using the payment id as
+  the reference; checkout is the fully idempotent client path.
+- Rate limiting is per-IP and per-replica when Redis is absent.
+- The payment gateway is deterministic and local; a real PSP adapter must add
+  provider idempotency and webhook signature verification.
+- The Kafka consumer's downstream effect is a logged seam; fulfilment, email and
+  analytics are out of scope.
+
+## 60.6 Change control
+
+Any future architectural change must be made in the same change set as its
+architecture test, and must update this snapshot plus the relevant README
+sections. Do not weaken a boundary test or a failing test to make a change pass.
+The final quality gate is:
+
+```bash
+.venv/bin/ruff format --check .
+.venv/bin/ruff check .
+.venv/bin/mypy app
+.venv/bin/python -m pytest -q
+```
