@@ -1,0 +1,17 @@
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+tests
+loadtest
+.git
+.github
+docker
+.gitignore
+.env
+*.log
+.DS_Store
+compose.yaml
+Dockerfile
+.dockerignore

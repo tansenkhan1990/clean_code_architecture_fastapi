@@ -1,0 +1,15 @@
+aws_region  = "eu-west-1"
+environment = "production"
+project     = "ecommerce"
+
+# Build and push first:
+#   docker build -t "$ECR_REPO:$(git rev-parse --short HEAD)" .
+#   docker push "$ECR_REPO:$(git rev-parse --short HEAD)"
+app_image = "123456789012.dkr.ecr.eu-west-1.amazonaws.com/ecommerce-production:abc1234"
+
+desired_count          = 2
+db_instance_class      = "db.t4g.micro"
+redis_node_type        = "cache.t4g.micro"
+enable_msk             = false
+bootstrap_admin_emails = "owner@example.com"
+cors_origins           = "https://shop.example.com"
