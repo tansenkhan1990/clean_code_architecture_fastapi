@@ -44,9 +44,6 @@ def create_http_app(
         version="1.0.0",
         description=API_DESCRIPTION,
         lifespan=lifespan,
-        docs_url="/docs",
-        redoc_url="/redoc",
-        openapi_url="/openapi.json",
     )
     app.state.container = container
     app.state.metrics = container.metrics
