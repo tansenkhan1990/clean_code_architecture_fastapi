@@ -2584,7 +2584,8 @@ Domain and application additionally may not import:
 
 ```text
 fastapi, pydantic, pydantic_settings, sqlalchemy, asyncpg, redis,
-aiokafka, jwt, argon2, prometheus_client, opentelemetry, os, dotenv, uuid
+aiokafka, jwt, argon2, prometheus_client, opentelemetry, os, dotenv, uuid,
+pathlib, socket, subprocess, shutil, httpx, requests, aiohttp
 ```
 
 Nondeterminism is injected through ports:
@@ -2594,6 +2595,13 @@ Nondeterminism is injected through ports:
   claim tokens.
 - `EventPublisher` accepts a domain `event`; the adapter owns the transport
   subject and envelope.
+
+`tests/architecture/test_import_boundaries.py` enforces the rules above at call
+level as well as import level: it resolves import aliases and fails on
+`datetime.now`/`utcnow`/`today`, `time.time`/`monotonic`, and `uuid1`/`uuid4`
+calls in `domain` and `application`. Pure parsing such as
+`datetime.fromisoformat` remains allowed, because only the ambient clock is
+forbidden, not the `datetime` module.
 
 `Depends()` remains wiring only. The `HttpContainer` Protocol lets the HTTP
 adapter obtain already-constructed use cases without importing `app.main`.
@@ -2665,3 +2673,18 @@ The final quality gate is:
 .venv/bin/mypy app
 .venv/bin/python -m pytest -q
 ```
+
+## 60.7 Delta — 2026-12-08
+
+A rules audit against the coding-assistant constraints found the runtime code
+compliant and left the architecture untouched. Two gaps were closed:
+
+| Change | Reason |
+| --- | --- |
+| `tests/architecture/test_import_boundaries.py` now rejects filesystem/network imports (`pathlib`, `socket`, `subprocess`, `shutil`, `httpx`, `requests`, `aiohttp`) in `domain`/`application`, and resolves aliases to reject ambient-clock and UUID-generation calls at call level | The previous test only banned `import uuid`, so `datetime.datetime.now()` or `from uuid import uuid4` would have passed; the determinism rule was documented but not enforced |
+| `PATTERNS.md` added and linked from README §11 and §16 | The instruction set requires a short pattern register distinguishing verified, supported, and deliberately absent patterns |
+
+Re-verified after the change: `ruff format --check .` (202 files already
+formatted), `ruff check .` (clean), `mypy app` (171 files), `pytest -q`
+(83 passed, including 6 architecture tests). No production code, API contract, migration,
+event schema, or idempotency semantic changed.

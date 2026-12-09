@@ -389,7 +389,10 @@ DLQ).
   unknown provider outcome, outbox backoff/dead-lettering.
 - **HTTP e2e** — real routing, DI, middleware, validation, error mapping, status
   codes, cursor-free pagination, metrics endpoints.
-- **Architecture** — AST import-boundary checks; a violation fails the suite.
+- **Architecture** — AST import-boundary checks, plus call-level checks that
+  domain/application never read an ambient clock or generate UUIDs directly;
+  a violation fails the suite. The design-pattern inventory lives in
+  [`PATTERNS.md`](PATTERNS.md).
 - **PostgreSQL integration** — real migrations, real locks, concurrent checkout,
   outbox publication. Uses `TEST_DATABASE_URL` if set, else Testcontainers;
   skips with a clear message when Docker is unavailable.
@@ -481,6 +484,10 @@ and application code never read the environment.
 ---
 
 ## 16. Design decisions and trade-offs
+
+See [`PATTERNS.md`](PATTERNS.md) for the pattern register: which patterns are
+implemented and verified, which the architecture merely supports, and which were
+deliberately rejected.
 
 - **Modular monolith first.** Microservices would multiply the failure surface
   before the business rules are stable. Bounded contexts are already separated
